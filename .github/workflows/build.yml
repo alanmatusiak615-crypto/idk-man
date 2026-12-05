@@ -21,10 +21,20 @@ jobs:
           mv src/main/resources/modid.mixins.json src/main/resources/starterkit.mixins.json
           mv src/client/resources/modid.client.mixins.json src/client/resources/starterkit.client.mixins.json
           rm src/main/java/com/example/ExampleMod.java
+          rm src/client/java/com/example/client/ExampleModClient.java
           sed -i 's/modid/starterkit/g' build.gradle settings.gradle src/main/resources/fabric.mod.json
           sed -i 's/com.example.ExampleMod"/com.example.StarterKitMod"/' src/main/resources/fabric.mod.json
+          sed -i 's/com.example.client.ExampleModClient/com.example.client.StarterKitClient/' src/main/resources/fabric.mod.json
           sed -i 's/"name": "Example Mod"/"name": "Starter Kit"/' src/main/resources/fabric.mod.json
-          cat > src/main/java/com/example/StarterKitMod.java <<'EOF'
+          mkdir -p src/main/resources/assets/starterkit/lang
+          cat > src/main/resources/assets/starterkit/lang/en_us.json <<'LANG_EOF'
+          {
+            "key.starterkit.menu": "Open Module Menu",
+            "key.starterkit.zoom": "Zoom",
+            "key.category.starterkit.modules": "Starter Kit"
+          }
+          LANG_EOF
+          cat > src/main/java/com/example/StarterKitMod.java <<'MOD_EOF'
           package com.example;
 
           import com.mojang.brigadier.Command;
@@ -49,11 +59,385 @@ jobs:
                       }))
                   );
                   ServerPlayConnectionEvents.JOIN.register((handler, sender, server) ->
-                      handler.getPlayer().sendSystemMessage(Component.literal("Welcome! Type /heal if you need it."))
+                      handler.getPlayer().sendSystemMessage(Component.literal("Welcome! Press Right Shift for the module menu."))
                   );
               }
           }
-          EOF
+          MOD_EOF
+          cat > src/client/java/com/example/client/StarterKitClient.java <<'CLIENT_EOF'
+          package com.example.client;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.time.LocalTime;
+          import java.time.format.DateTimeFormatter;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Properties;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.DeltaTracker;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.entity.EquipmentSlot;
+          import net.minecraft.world.item.ItemStack;
+          import org.lwjgl.glfw.GLFW;
+
+          public class StarterKitClient implements ClientModInitializer {
+
+              // ---------------------------------------------------------------- modules
+              public static class Feature {
+                  public final String name;
+                  public final String category;
+                  public boolean enabled;
+
+                  public Feature(String name, String category, boolean enabled) {
+                      this.name = name;
+                      this.category = category;
+                      this.enabled = enabled;
+                  }
+              }
+
+              public static final String[] CATEGORIES = {"PvP", "Visual", "Info"};
+              public static final List<Feature> MODULES = new ArrayList<>();
+
+              private static Feature add(String name, String category, boolean enabled) {
+                  Feature m = new Feature(name, category, enabled);
+                  MODULES.add(m);
+                  return m;
+              }
+
+              // PvP
+              public static final Feature CPS = add("CPS Counter", "PvP", true);
+              public static final Feature KEYSTROKES = add("Keystrokes", "PvP", true);
+              public static final Feature ARMOR = add("Armor Status", "PvP", true);
+              public static final Feature AUTO_SPRINT = add("Auto Sprint", "PvP", false);
+              // Visual
+              public static final Feature ZOOM = add("Zoom (hold C)", "Visual", true);
+              public static final Feature FULLBRIGHT = add("Fullbright", "Visual", false);
+              public static final Feature CENTER_DOT = add("Crosshair Dot", "Visual", false);
+              // Info
+              public static final Feature FPS = add("FPS", "Info", true);
+              public static final Feature COORDS = add("Coordinates", "Info", true);
+              public static final Feature DIRECTION = add("Direction", "Info", false);
+              public static final Feature SPEED = add("Speed", "Info", false);
+              public static final Feature CLOCK = add("Clock", "Info", false);
+              public static final Feature TIMER = add("Session Timer", "Info", false);
+
+              // ------------------------------------------------------------------ keys
+              private static final KeyMapping.Category CATEGORY = KeyMapping.Category.register(
+                      Identifier.fromNamespaceAndPath("starterkit", "modules"));
+
+              private static final KeyMapping MENU_KEY = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                      "key.starterkit.menu", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, CATEGORY));
+
+              private static final KeyMapping ZOOM_KEY = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                      "key.starterkit.zoom", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_C, CATEGORY));
+
+              // ----------------------------------------------------------------- state
+              private static Integer savedFov = null;
+              private static boolean sprintForced = false;
+              private static boolean nightVisionForced = false;
+
+              private static boolean havePos = false;
+              private static double lastX = 0;
+              private static double lastZ = 0;
+              private static double speed = 0;
+
+              private static int frames = 0;
+              private static int fps = 0;
+              private static long fpsWindowStart = System.currentTimeMillis();
+
+              private static final long START_TIME = System.currentTimeMillis();
+              private static final ArrayDeque<Long> LEFT_CLICKS = new ArrayDeque<>();
+              private static final ArrayDeque<Long> RIGHT_CLICKS = new ArrayDeque<>();
+              private static boolean lastAttack = false;
+              private static boolean lastUse = false;
+
+              @Override
+              public void onInitializeClient() {
+                  loadConfig();
+                  ClientTickEvents.END_CLIENT_TICK.register(StarterKitClient::onTick);
+                  HudElementRegistry.attachElementBefore(VanillaHudElements.CHAT,
+                          Identifier.fromNamespaceAndPath("starterkit", "hud"), StarterKitClient::renderHud);
+              }
+
+              // ------------------------------------------------------------------ tick
+              private static void onTick(Minecraft mc) {
+                  while (MENU_KEY.consumeClick()) {
+                      if (mc.screen == null) {
+                          mc.setScreen(new ModMenuScreen());
+                      }
+                  }
+
+                  // Zoom: lower the FOV while the key is held, then restore it.
+                  if (ZOOM.enabled && ZOOM_KEY.isDown() && mc.screen == null) {
+                      if (savedFov == null) {
+                          savedFov = mc.options.fov().get();
+                      }
+                      mc.options.fov().set(30);
+                  } else if (savedFov != null) {
+                      mc.options.fov().set(savedFov);
+                      savedFov = null;
+                  }
+
+                  if (mc.player == null) {
+                      havePos = false;
+                      return;
+                  }
+
+                  // Auto sprint: hold the sprint key for you.
+                  if (AUTO_SPRINT.enabled) {
+                      mc.options.keySprint.setDown(true);
+                      sprintForced = true;
+                  } else if (sprintForced) {
+                      mc.options.keySprint.setDown(false);
+                      sprintForced = false;
+                  }
+
+                  // Fullbright: client-side night vision.
+                  if (FULLBRIGHT.enabled) {
+                      if (!mc.player.hasEffect(MobEffects.NIGHT_VISION)) {
+                          mc.player.addEffect(new MobEffectInstance(MobEffects.NIGHT_VISION, 100000, 0, false, false));
+                      }
+                      nightVisionForced = true;
+                  } else if (nightVisionForced) {
+                      mc.player.removeEffect(MobEffects.NIGHT_VISION);
+                      nightVisionForced = false;
+                  }
+
+                  // Speed (blocks per second, smoothed).
+                  double x = mc.player.getX();
+                  double z = mc.player.getZ();
+                  if (havePos) {
+                      double dx = x - lastX;
+                      double dz = z - lastZ;
+                      double now = Math.sqrt(dx * dx + dz * dz) * 20.0;
+                      speed = speed * 0.8 + now * 0.2;
+                  }
+                  lastX = x;
+                  lastZ = z;
+                  havePos = true;
+              }
+
+              // ------------------------------------------------------------------- HUD
+              private static int line(GuiGraphics g, Minecraft mc, String text, int y) {
+                  g.drawString(mc.font, text, 6, y, 0xFFFFFFFF, true);
+                  return y + 11;
+              }
+
+              private static void drawKey(GuiGraphics g, Minecraft mc, int x, int y, int w, int h, String label, boolean down) {
+                  g.fill(x, y, x + w, y + h, down ? 0xB0FFFFFF : 0x80000000);
+                  int tx = x + (w - mc.font.width(label)) / 2;
+                  int ty = y + (h - 8) / 2;
+                  g.drawString(mc.font, label, tx, ty, down ? 0xFF000000 : 0xFFFFFFFF, false);
+              }
+
+              private static void renderHud(GuiGraphics g, DeltaTracker tickCounter) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null) {
+                      return;
+                  }
+                  long now = System.currentTimeMillis();
+
+                  frames++;
+                  if (now - fpsWindowStart >= 1000) {
+                      fps = frames;
+                      frames = 0;
+                      fpsWindowStart = now;
+                  }
+
+                  int y = 6;
+                  if (FPS.enabled) {
+                      y = line(g, mc, "FPS: " + fps, y);
+                  }
+                  if (COORDS.enabled) {
+                      y = line(g, mc, String.format(Locale.ROOT, "XYZ: %.1f / %.1f / %.1f",
+                              mc.player.getX(), mc.player.getY(), mc.player.getZ()), y);
+                  }
+                  if (DIRECTION.enabled) {
+                      String[] names = {"South (+Z)", "West (-X)", "North (-Z)", "East (+X)"};
+                      float yaw = ((mc.player.getYRot() % 360f) + 360f) % 360f;
+                      int index = ((int) ((yaw + 45f) / 90f)) % 4;
+                      y = line(g, mc, "Facing: " + names[index], y);
+                  }
+                  if (SPEED.enabled) {
+                      y = line(g, mc, String.format(Locale.ROOT, "Speed: %.1f b/s", speed), y);
+                  }
+                  if (CLOCK.enabled) {
+                      y = line(g, mc, "Time: " + LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")), y);
+                  }
+                  if (TIMER.enabled) {
+                      long secs = (now - START_TIME) / 1000;
+                      y = line(g, mc, String.format(Locale.ROOT, "Session: %d:%02d:%02d",
+                              secs / 3600, (secs / 60) % 60, secs % 60), y);
+                  }
+
+                  boolean attack = mc.options.keyAttack.isDown();
+                  boolean use = mc.options.keyUse.isDown();
+
+                  if (CPS.enabled) {
+                      if (attack && !lastAttack) {
+                          LEFT_CLICKS.addLast(now);
+                      }
+                      if (use && !lastUse) {
+                          RIGHT_CLICKS.addLast(now);
+                      }
+                      while (!LEFT_CLICKS.isEmpty() && now - LEFT_CLICKS.peekFirst() > 1000) {
+                          LEFT_CLICKS.pollFirst();
+                      }
+                      while (!RIGHT_CLICKS.isEmpty() && now - RIGHT_CLICKS.peekFirst() > 1000) {
+                          RIGHT_CLICKS.pollFirst();
+                      }
+                      y = line(g, mc, "CPS: " + LEFT_CLICKS.size() + " | " + RIGHT_CLICKS.size(), y);
+                  }
+                  lastAttack = attack;
+                  lastUse = use;
+
+                  if (KEYSTROKES.enabled) {
+                      int kx = 10;
+                      int ky = g.guiHeight() / 2 - 20;
+                      drawKey(g, mc, kx + 24, ky, 22, 22, "W", mc.options.keyUp.isDown());
+                      drawKey(g, mc, kx, ky + 24, 22, 22, "A", mc.options.keyLeft.isDown());
+                      drawKey(g, mc, kx + 24, ky + 24, 22, 22, "S", mc.options.keyDown.isDown());
+                      drawKey(g, mc, kx + 48, ky + 24, 22, 22, "D", mc.options.keyRight.isDown());
+                      drawKey(g, mc, kx, ky + 48, 34, 20, "LMB", attack);
+                      drawKey(g, mc, kx + 36, ky + 48, 34, 20, "RMB", use);
+                      drawKey(g, mc, kx, ky + 70, 70, 14, "SPACE", mc.options.keyJump.isDown());
+                  }
+
+                  if (ARMOR.enabled) {
+                      EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+                      int ax = g.guiWidth() - 24;
+                      int ay = g.guiHeight() / 2 - 40;
+                      for (int i = 0; i < slots.length; i++) {
+                          ItemStack stack = mc.player.getItemBySlot(slots[i]);
+                          if (stack.isEmpty()) {
+                              continue;
+                          }
+                          int iy = ay + i * 20;
+                          g.renderItem(stack, ax, iy);
+                          int max = stack.getMaxDamage();
+                          if (stack.isDamageableItem() && max > 0) {
+                              int pct = (max - stack.getDamageValue()) * 100 / max;
+                              String label = pct + "%";
+                              g.drawString(mc.font, label, ax - mc.font.width(label) - 3, iy + 4, 0xFFFFFFFF, true);
+                          }
+                      }
+                  }
+
+                  if (CENTER_DOT.enabled) {
+                      int cx = g.guiWidth() / 2;
+                      int cy = g.guiHeight() / 2;
+                      g.fill(cx - 1, cy - 1, cx + 1, cy + 1, 0xFFFF3030);
+                  }
+              }
+
+              // ------------------------------------------------------------------ menu
+              private static Component label(Feature m) {
+                  return Component.literal((m.enabled ? "\u00a7a" : "\u00a7c") + m.name);
+              }
+
+              public static class ModMenuScreen extends Screen {
+                  private int colWidth = 100;
+                  private int startX = 10;
+
+                  public ModMenuScreen() {
+                      super(Component.literal("Modules"));
+                  }
+
+                  @Override
+                  protected void init() {
+                      int cols = CATEGORIES.length;
+                      colWidth = Math.min(120, (this.width - 30) / cols - 6);
+                      int total = cols * colWidth + (cols - 1) * 6;
+                      startX = (this.width - total) / 2;
+                      for (int c = 0; c < cols; c++) {
+                          int row = 0;
+                          for (Feature m : MODULES) {
+                              if (!m.category.equals(CATEGORIES[c])) {
+                                  continue;
+                              }
+                              int x = startX + c * (colWidth + 6);
+                              int y = 44 + row * 24;
+                              Button button = Button.builder(label(m), btn -> {
+                                  m.enabled = !m.enabled;
+                                  btn.setMessage(label(m));
+                                  saveConfig();
+                              }).bounds(x, y, colWidth, 20).build();
+                              this.addRenderableWidget(button);
+                              row++;
+                          }
+                      }
+                  }
+
+                  @Override
+                  public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
+                      super.render(g, mouseX, mouseY, delta);
+                      g.drawCenteredString(this.font, "Modules  (green = ON, red = OFF)", this.width / 2, 12, 0xFFFFFFFF);
+                      for (int c = 0; c < CATEGORIES.length; c++) {
+                          int cx = startX + c * (colWidth + 6) + colWidth / 2;
+                          g.drawCenteredString(this.font, CATEGORIES[c], cx, 30, 0xFFFFDD55);
+                      }
+                      g.drawCenteredString(this.font, "Press ESC to close", this.width / 2, this.height - 16, 0xFFAAAAAA);
+                  }
+              }
+
+              // ---------------------------------------------------------------- config
+              private static Path configFile() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("starterkit-modules.properties");
+              }
+
+              private static String keyOf(Feature m) {
+                  return m.name.replaceAll("[^A-Za-z]", "");
+              }
+
+              private static void loadConfig() {
+                  Path file = configFile();
+                  if (!Files.exists(file)) {
+                      return;
+                  }
+                  try (InputStream in = Files.newInputStream(file)) {
+                      Properties props = new Properties();
+                      props.load(in);
+                      for (Feature m : MODULES) {
+                          m.enabled = Boolean.parseBoolean(props.getProperty(keyOf(m), String.valueOf(m.enabled)));
+                      }
+                  } catch (IOException e) {
+                      // Ignore: defaults stay.
+                  }
+              }
+
+              private static void saveConfig() {
+                  Properties props = new Properties();
+                  for (Feature m : MODULES) {
+                      props.setProperty(keyOf(m), String.valueOf(m.enabled));
+                  }
+                  try (OutputStream out = Files.newOutputStream(configFile())) {
+                      props.store(out, "Starter Kit modules");
+                  } catch (IOException e) {
+                      // Ignore: not critical.
+                  }
+              }
+          }
+          CLIENT_EOF
       - name: Build
         working-directory: mod
         run: |
